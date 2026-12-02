@@ -19,6 +19,8 @@ const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
 const PORT = process.env.PORT || 3001;
 const AI_MODEL = process.env.AI_MODEL || "gpt-4.1-mini";
 const MEMORY_ENABLED = process.env.MEMORY_ENABLED === "true";
+const MEMORY_TURN_LIMIT = 10;
+const MEMORY_MESSAGE_LIMIT = MEMORY_TURN_LIMIT * 2;
 
 if (!BOT_TOKEN) throw new Error("Missing BOT_TOKEN");
 if (!OPENAI_API_KEY) throw new Error("Missing OPENAI_API_KEY");
@@ -38,6 +40,7 @@ let AI_CHAT_ENABLED = false;
 
 const USER_COOLDOWN_MS = 5 * 1000;
 const userCooldown = new Map();
+const pendingUserTurns = new Map();
 
 let BINGX_SYMBOL_CACHE = [];
 let BINGX_SYMBOL_CACHE_TIME = 0;
@@ -242,105 +245,108 @@ async function initDatabase() {
   console.log("PostgreSQL memory ready ✅");
 }
 
+function canUseUserMemory(ctx) {
+  return Boolean(
+    db && MEMORY_ENABLED && ctx.chat?.id != null && ctx.from?.id != null &&
+    !ctx.from.is_bot && !ctx.message?.sender_chat
+  );
+}
+
+async function inUserOrder(ctx, next) {
+  if (!canUseUserMemory(ctx)) return next();
+
+  const key = `${ctx.chat.id}:${ctx.from.id}`;
+  const previous = pendingUserTurns.get(key) || Promise.resolve();
+  // A failed turn must not block later messages from this user.
+  const current = previous.catch(() => {}).then(() => next());
+  pendingUserTurns.set(key, current);
+  try {
+    return await current;
+  } finally {
+    if (pendingUserTurns.get(key) === current) pendingUserTurns.delete(key);
+  }
+}
+
 async function getUserMemory(ctx) {
-  if (!db || !MEMORY_ENABLED) return null;
-
-  const chatId = String(ctx.chat?.id || "");
-  const userId = String(ctx.from?.id || "");
-
-  if (!chatId || !userId) return null;
-
+  if (!canUseUserMemory(ctx)) return null;
   const res = await db.query(
     `SELECT * FROM chat_memory WHERE chat_id = $1 AND user_id = $2 LIMIT 1`,
-    [chatId, userId]
+    [String(ctx.chat.id), String(ctx.from.id)]
   );
-
   return res.rows[0] || null;
 }
 
-async function saveUserMemory(ctx, userText, botAnswer, symbol, mode) {
-  if (!db || !MEMORY_ENABLED) return;
+async function saveUserMemory(ctx, userText, botAnswer, symbol, mode, botMessageId) {
+  if (!canUseUserMemory(ctx)) return;
 
-  const chatId = String(ctx.chat?.id || "");
-  const userId = String(ctx.from?.id || "");
-  const username = ctx.from?.username || null;
-  const firstName = ctx.from?.first_name || null;
-
-  if (!chatId || !userId) return;
-
-  const oldMemory = await getUserMemory(ctx);
-  const oldMessages = Array.isArray(oldMemory?.messages)
-    ? oldMemory.messages
-    : [];
-
-  const newMessages = [
-    ...oldMessages,
-    {
-      role: "user",
-      text: String(userText || "").slice(0, 1000),
-      time: new Date().toISOString(),
-    },
-    {
-      role: "bot",
-      text: String(botAnswer || "").slice(0, 1500),
-      time: new Date().toISOString(),
-    },
-  ].slice(-10);
+  const time = new Date().toISOString();
+  const messageId = ctx.message.message_id;
+  const turn = [
+    { role: "user", text: userText, time, message_id: messageId },
+    { role: "bot", text: botAnswer, time, message_id: botMessageId, symbol, mode },
+  ];
 
   await db.query(
     `
     INSERT INTO chat_memory (
       chat_id, user_id, username, first_name,
-      gender, preferred_mode, last_symbol, messages, updated_at
+      preferred_mode, last_symbol, messages, updated_at
     )
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, NOW())
+    VALUES ($1, $2, $3, $4, COALESCE($5::text, 'DEFAULT'), $6, $7::jsonb, NOW())
     ON CONFLICT (chat_id, user_id)
     DO UPDATE SET
       username = EXCLUDED.username,
       first_name = EXCLUDED.first_name,
-      gender = COALESCE(chat_memory.gender, EXCLUDED.gender, 'UNKNOWN'),
-      preferred_mode = EXCLUDED.preferred_mode,
+      preferred_mode = COALESCE($5::text, chat_memory.preferred_mode, 'DEFAULT'),
       last_symbol = COALESCE(EXCLUDED.last_symbol, chat_memory.last_symbol),
-      messages = EXCLUDED.messages,
+      messages = (
+        SELECT jsonb_agg(recent.message ORDER BY recent.position)
+        FROM (
+          SELECT message, position
+          FROM jsonb_array_elements(
+            (CASE WHEN jsonb_typeof(chat_memory.messages) = 'array'
+                  THEN chat_memory.messages ELSE '[]'::jsonb END) || EXCLUDED.messages
+          ) WITH ORDINALITY AS history(message, position)
+          ORDER BY position DESC
+          LIMIT $8
+        ) AS recent
+      ),
       updated_at = NOW()
+    WHERE NOT COALESCE(chat_memory.messages @> $9::jsonb, FALSE)
     `,
     [
-      chatId,
-      userId,
-      username,
-      firstName,
-      oldMemory?.gender || "UNKNOWN",
-      mode || oldMemory?.preferred_mode || "DEFAULT",
-      symbol || oldMemory?.last_symbol || null,
-      JSON.stringify(newMessages),
+      String(ctx.chat.id),
+      String(ctx.from.id),
+      ctx.from.username || null,
+      ctx.from.first_name || null,
+      mode,
+      symbol,
+      JSON.stringify(turn),
+      MEMORY_MESSAGE_LIMIT,
+      JSON.stringify([{ role: "user", message_id: messageId }]),
     ]
   );
 }
 
 async function forgetUserMemory(ctx) {
-  if (!db || !MEMORY_ENABLED) return false;
-
-  const chatId = String(ctx.chat?.id || "");
-  const userId = String(ctx.from?.id || "");
+  if (!canUseUserMemory(ctx)) return false;
 
   await db.query(
     `DELETE FROM chat_memory WHERE chat_id = $1 AND user_id = $2`,
-    [chatId, userId]
+    [String(ctx.chat.id), String(ctx.from.id)]
   );
 
   return true;
 }
 
 async function setUserGender(ctx, gender) {
-  if (!db || !MEMORY_ENABLED) return false;
+  if (!canUseUserMemory(ctx)) return false;
 
-  const chatId = String(ctx.chat?.id || "");
-  const userId = String(ctx.from?.id || "");
+  const chatId = String(ctx.chat.id);
+  const userId = String(ctx.from.id);
   const username = ctx.from?.username || null;
   const firstName = ctx.from?.first_name || null;
   const nextGender = normalizeGender(gender);
-
-  if (!chatId || !userId) return false;
 
   await db.query(
     `
@@ -376,15 +382,9 @@ Cách xưng hô:
   }
 
   const name = memory.first_name || memory.username || "anh em";
-  const messages = Array.isArray(memory.messages) ? memory.messages : [];
   const gender = normalizeGender(memory.gender);
   const salutation = salutationFromGender(gender);
   const salutationHint = inferSalutationHint(memory);
-
-  const recent = messages
-    .slice(-6)
-    .map((m) => `${m.role}: ${m.text}`)
-    .join("\n");
 
   return `
 MEMORY USER:
@@ -398,14 +398,11 @@ Gợi ý xưng hô nếu chưa rõ: ${salutationHint}
 Mode hay dùng: ${memory.preferred_mode || "DEFAULT"}
 Coin gần nhất: ${memory.last_symbol || "N/A"}
 
-Ngữ cảnh gần đây:
-${recent || "Chưa có"}
-
 Cách dùng memory:
 - Nếu giới tính là Nam thì gọi user là "anh".
 - Nếu giới tính là Nữ thì gọi user là "chị".
 - Nếu giới tính chưa rõ, AI tự phân tích theo tên/ngữ cảnh; nếu không chắc thì dùng "anh/chị", "anh em" hoặc gọi tên.
-- Nếu user hỏi "coin này", "con này", "nó", "tiếp đi", hãy hiểu là đang nói tới coin gần nhất nếu hợp lý.
+- Khi user hỏi tiếp, ưu tiên tin nhắn họ đang trả lời, rồi đến chủ đề ở lượt gần nhất.
 - Nếu user từng thích scalp/swing, ưu tiên mode đó khi câu hỏi không ghi rõ.
 - Không được nói lộ rằng đang đọc memory.
 `;
@@ -413,7 +410,7 @@ Cách dùng memory:
 
 // ================= MODE =================
 
-function detectTradeMode(text, memory = null) {
+function detectTradeMode(text, memory = null, replyMode = null) {
   const lower = String(text || "").toLowerCase();
 
   if (
@@ -437,7 +434,8 @@ function detectTradeMode(text, memory = null) {
     return "SWING";
   }
 
-  return memory?.preferred_mode || "DEFAULT";
+  const savedMode = replyMode || memory?.preferred_mode;
+  return savedMode === "SCALP" || savedMode === "SWING" ? savedMode : "DEFAULT";
 }
 
 function getModeConfig(mode) {
@@ -743,7 +741,7 @@ async function getXauKlines(interval = "1h", limit = 650) {
   return candles.slice(-limit);
 }
 
-async function detectSymbol(text, memory = null) {
+async function detectSymbol(text, memory = null, activeTurn = null) {
   if (!text) return null;
 
   const upper = String(text).toUpperCase();
@@ -786,11 +784,15 @@ async function detectSymbol(text, memory = null) {
     if (bingxSymbols.includes(pair)) return pair;
   }
 
-  if (
-    memory?.last_symbol &&
-    /(coin này|con này|nó|tiếp|lại|chart này|kèo này)/i.test(text)
-  ) {
-    return memory.last_symbol;
+  // Older records keep the symbol on the profile. New replies also identify their own topic.
+  const activeSymbol = activeTurn && Object.hasOwn(activeTurn, "symbol")
+    ? activeTurn.symbol
+    : memory?.last_symbol;
+  if (/(coin này|con này|chart này|kèo này|\b(?:entry|sl|stl|tp\d*)\b)/i.test(text)) {
+    return activeSymbol || memory?.last_symbol || null;
+  }
+  if (/(nó|tiếp|lại)/i.test(text)) {
+    return activeSymbol || null;
   }
 
   return null;
@@ -1562,7 +1564,16 @@ Phong thái riêng CDT:
 - Không quá gắt, không troll quá đà.`;
 }
 
-async function askChatGPT(userMessage, symbol, mode, memory) {
+function historyInput(messages, repliedTurn) {
+  return messages
+    .filter((m) => (m?.role === "user" || m?.role === "bot") && typeof m.text === "string")
+    .map((m) => ({
+      role: m.role === "bot" ? "assistant" : "user",
+      content: m === repliedTurn ? `[Tin nhắn người dùng đang trả lời]\n${m.text}` : m.text,
+    }));
+}
+
+async function askChatGPT(userMessage, symbol, mode, memory, history) {
   const data = await getMarketContext(symbol, mode);
 
   const marketContext = `
@@ -1598,32 +1609,27 @@ Yêu cầu:
   const response = await openai.responses.create({
     model: AI_MODEL,
     instructions: buildTradePrompt(),
-    input: `
-User hỏi:
-${userMessage}
-
-${memoryText(memory)}
-
-${groupStyleText()}
-
-${marketContext}
-`,
+    input: [
+      ...history,
+      {
+        role: "user",
+        content: `${memoryText(memory)}\n\n${marketContext}\n\nUser hỏi:\n${userMessage}`,
+      },
+    ],
     max_output_tokens: 650,
   });
 
   return response.output_text || "Thư Ký chưa phân tích được.";
 }
 
-async function askChatOnly(text, memory) {
+async function askChatOnly(text, memory, history) {
   const response = await openai.responses.create({
     model: AI_MODEL,
     instructions: buildChatPrompt(),
-    input: `
-${memoryText(memory)}
-
-User hỏi:
-${text}
-`,
+    input: [
+      ...history,
+      { role: "user", content: `${memoryText(memory)}\n\nUser hỏi:\n${text}` },
+    ],
     max_output_tokens: 350,
   });
 
@@ -1693,18 +1699,20 @@ bot.command("ai_off", async (ctx) => {
   await ctx.reply("Đã tắt chat AI ngoài market ⛔");
 });
 
-bot.command("forgetme", async (ctx) => {
+bot.command("forgetme", inUserOrder, async (ctx) => {
   if (!isAllowedGroup(ctx)) return;
 
+  if (ctx.message?.sender_chat) return ctx.reply("Hãy gửi lệnh bằng tài khoản Telegram cá nhân.");
   const ok = await forgetUserMemory(ctx);
   if (!ok) return ctx.reply("Memory chưa được bật hoặc chưa có database.");
 
   await ctx.reply("Đã xoá memory của bạn trong group này ✅");
 });
 
-bot.command("gender", async (ctx) => {
+bot.command("gender", inUserOrder, async (ctx) => {
   if (!isAllowedGroup(ctx)) return;
 
+  if (ctx.message?.sender_chat) return ctx.reply("Hãy gửi lệnh bằng tài khoản Telegram cá nhân.");
   if (!MEMORY_ENABLED || !db) {
     return ctx.reply("Memory/database chưa bật nên chưa lưu giới tính được.");
   }
@@ -1750,13 +1758,45 @@ bot.command("status", async (ctx) => {
       `Group ID: ${ctx.chat?.id}\n` +
       `Bot status: ${BOT_ENABLED ? "ON ✅" : "OFF ⛔"}\n` +
       `AI chat ngoài market: ${AI_CHAT_ENABLED ? "ON ✅" : "OFF ⛔"}\n` +
-      `Memory: ${MEMORY_ENABLED && db ? "ON ✅" : "OFF ⛔"}\n` +
+      `Memory: ${MEMORY_ENABLED && db ? `ON ✅ (${MEMORY_TURN_LIMIT} lượt hỏi–đáp/người/nhóm)` : "OFF ⛔"}\n` +
       `Model: ${AI_MODEL}\n` +
       `EMA: 34/89/200/610\n` +
       `Signal Engine: ON ✅\n` +
       `Data source: BingX Futures`
   );
 });
+
+async function answerUserMessage(ctx, text) {
+  const memory = await getUserMemory(ctx);
+  const messages = Array.isArray(memory?.messages)
+    ? memory.messages.slice(-MEMORY_MESSAGE_LIMIT)
+    : [];
+  const messageId = ctx.message.message_id;
+  if (messages.some((m) => m?.role === "user" && m.message_id === messageId)) return;
+
+  const replyId = ctx.message.reply_to_message?.message_id;
+  const repliedTurn = replyId == null ? null : messages.find(
+    (m) => m?.role === "bot" && m.message_id === replyId
+  );
+  const activeTurn = repliedTurn || messages.at(-1);
+  const symbol = (await detectSymbol(text, memory, activeTurn)) || repliedTurn?.symbol || null;
+  if (!symbol && !AI_CHAT_ENABLED) return;
+
+  await ctx.sendChatAction("typing");
+  const history = historyInput(messages, repliedTurn);
+  const mode = symbol ? detectTradeMode(text, memory, repliedTurn?.mode) : null;
+  const answer = symbol
+    ? await askChatGPT(text, symbol, mode, memory, history)
+    : await askChatOnly(text, memory, history);
+
+  const sent = await ctx.reply(answer, { reply_to_message_id: messageId });
+  try {
+    await saveUserMemory(ctx, text, answer, symbol, mode, sent.message_id);
+  } catch (error) {
+    console.error("CDT_MEMORY_SAVE_ERROR:", error);
+    await ctx.reply("Em chưa lưu được lượt vừa rồi vào lịch sử.", { reply_to_message_id: messageId });
+  }
+}
 
 bot.on("text", async (ctx) => {
   try {
@@ -1767,7 +1807,9 @@ bot.on("text", async (ctx) => {
     if (!text) return;
     if (text.startsWith("/")) return;
     if (!BOT_ENABLED) return;
-    if (!isBotMentioned(text)) return;
+    const replyAuthorId = ctx.message.reply_to_message?.from?.id;
+    const isReplyToBot = replyAuthorId != null && replyAuthorId === ctx.botInfo.id;
+    if (!isBotMentioned(text) && !isReplyToBot) return;
 
     const userId = String(ctx.from?.id || "unknown");
     const now = Date.now();
@@ -1780,34 +1822,7 @@ bot.on("text", async (ctx) => {
 
     userCooldown.set(userId, now);
 
-    const memory = await getUserMemory(ctx);
-    const symbol = await detectSymbol(text, memory);
-
-    if (!symbol) {
-      if (!AI_CHAT_ENABLED) return;
-
-      await ctx.sendChatAction("typing");
-
-      const answer = await askChatOnly(text, memory);
-
-      await saveUserMemory(ctx, text, answer, null, "CHAT");
-
-      return ctx.reply(answer, {
-        reply_to_message_id: ctx.message.message_id,
-      });
-    }
-
-    const mode = detectTradeMode(text, memory);
-
-    await ctx.sendChatAction("typing");
-
-    const answer = await askChatGPT(text, symbol, mode, memory);
-
-    await saveUserMemory(ctx, text, answer, symbol, mode);
-
-    await ctx.reply(answer, {
-      reply_to_message_id: ctx.message.message_id,
-    });
+    await inUserOrder(ctx, () => answerUserMessage(ctx, text));
   } catch (error) {
     console.error("CDT_BOT_ERROR:", error);
     await ctx.reply("⚠️ Thư Ký đang bận hoặc market API timeout.");
