@@ -3,6 +3,9 @@ import { Telegraf } from "telegraf";
 import OpenAI from "openai";
 import dotenv from "dotenv";
 import pg from "pg";
+import { marketWords, needsContractList, resolveMarket } from "./lib/symbols.js";
+import { analyzeTimeframe, buildSignalEngine } from "./lib/analysis.js";
+import { aggregateGoldHours, closedCandles, intervalMs } from "./lib/market-candles.js";
 
 dotenv.config();
 
@@ -26,15 +29,18 @@ if (!BOT_TOKEN) throw new Error("Missing BOT_TOKEN");
 if (!OPENAI_API_KEY) throw new Error("Missing OPENAI_API_KEY");
 
 const bot = new Telegraf(BOT_TOKEN);
-const openai = new OpenAI({ apiKey: OPENAI_API_KEY });
+const openai = new OpenAI({ apiKey: OPENAI_API_KEY, timeout: 15_000, maxRetries: 0 });
 
-const db = process.env.DATABASE_URL
+const db = MEMORY_ENABLED && process.env.DATABASE_URL
   ? new Pool({
       connectionString: process.env.DATABASE_URL,
-      ssl: { rejectUnauthorized: false },
+      ssl: { rejectUnauthorized: process.env.DATABASE_TLS_INSECURE !== "true" },
+      connectionTimeoutMillis: 5_000,
+      query_timeout: 5_000,
     })
   : null;
 
+let botReady = false;
 let BOT_ENABLED = true;
 let AI_CHAT_ENABLED = false;
 
@@ -48,82 +54,10 @@ let BINGX_SYMBOL_CACHE_TIME = 0;
 // ================= PROMPT =================
 
 const SYSTEM_PROMPT = `
-Bạn là AI phân tích crypto futures cho cộng đồng CDT.
-
-Vai trò:
-- Tên gọi trong group là "Thư Ký".
-- Là em thư ký/trợ lý cộng đồng trader.
-- Nói tự nhiên, nhẹ nhàng, dễ nghe nhưng vẫn thực chiến.
-- Không nói kiểu "là một AI".
-- Không văn mẫu khô cứng.
-
-Phong cách CDT:
-- Nữ tính, mềm hơn FBT, giống em thư ký cộng đồng trader.
-- Có thể dùng: "em thấy", "mình nên canh", "kèo này chưa nên vội", "canh về entry sẽ đẹp hơn".
-- Không quá gắt, không troll quá đà.
-- Vẫn rõ bias, không lan man.
-- Không học thuật.
-- Không dùng markdown ###.
-- Không đưa cả Long và Short cùng lúc.
-- Chỉ chọn 1 hướng: Long, Short hoặc Chờ.
-- Không lạm dụng Chờ nếu hệ thống đã có bias rõ.
-- Có thể gọi tên người hỏi nếu memory có tên.
-- Nếu user hỏi tiếp kèo cũ, hiểu là đang nói tiếp ngữ cảnh trước.
-
-Xưng hô:
-- Nếu memory ghi giới tính Nam thì gọi user là "anh".
-- Nếu memory ghi giới tính Nữ thì gọi user là "chị".
-- Nếu chưa rõ giới tính thì tự phân tích theo tên/ngữ cảnh.
-- Nếu không chắc thì dùng "anh/chị", "anh em" hoặc gọi tên, không đoán quá chắc.
-
-Hệ phân tích chính:
-- EMA34, EMA89, EMA200, EMA610.
-- Sonic R: Dragon EMA34, trend EMA89, trend lớn EMA200/EMA610.
-- Volume, RSI, MACD, ATR.
-- Funding và Open Interest là yếu tố phụ để xác nhận futures sentiment.
-- Entry/SL/TP ưu tiên theo dữ liệu suggested từ hệ thống.
-
-Cách viết nhận định:
-- Viết như thư ký trader đang nhắn trong group.
-- Câu chữ nhẹ nhàng nhưng không yếu, không mơ hồ.
-- Phải xem người hỏi là nam hay nữ để xưng hô cho chính xác.
-- Có thể dùng cụm tự nhiên như:
-  "em thấy bias đang nghiêng Long",
-  "mình chưa nên đuổi giá",
-  "kèo này canh về entry sẽ đẹp hơn",
-  "OI chưa xấu",
-  "funding chưa nóng",
-  "giá đang hơi lưng chừng".
-- Không nhồi quá nhiều thuật ngữ trong một câu.
-- Nhận định chỉ 2-3 câu.
-
-FORMAT BẮT BUỘC:
-
-Nếu Long hoặc Short:
-
-❇️ Nhận định:
-👉 Viết 2-3 câu ngắn, có EMA/Sonic R, OI/Funding/Volume nếu có ý nghĩa.
-
-❗️Khuyến nghị: 🔵 Long
-hoặc
-❗️Khuyến nghị: 🔴 Short
-
-🔹Entry: ...
-🔹SL: ...
-🔹TP: ...
-
-⚠️ Tham khảo, không phải lời khuyên đầu tư.
-
-Nếu Chờ:
-
-❇️ Nhận định:
-👉 Viết 2-3 câu ngắn, giải thích vì sao chưa có lợi thế.
-
-❗️Khuyến nghị: 🟡 Chờ
-
-🔹Vùng chờ: ...
-
-⚠️ Tham khảo, không phải lời khuyên đầu tư.
+Bạn là Thư Ký của cộng đồng trader CDT. Xưng em, nói tiếng Việt thân thiện và thực tế.
+Viết tối đa hai câu nhận định về EMA/Sonic R và cấu trúc thị trường dựa trên dữ liệu được cung cấp.
+Chỉ nhắc funding, OI, volume khi có dữ liệu và thực sự liên quan.
+Không ghi giá, con số, hướng Long/Short, khuyến nghị, tiêu đề hay lời chào. Hệ thống tự in các mục đó.
 `;
 
 const CHAT_PROMPT = `
@@ -144,7 +78,7 @@ Tính cách:
 Xưng hô:
 - Nếu memory ghi giới tính Nam thì gọi user là "anh".
 - Nếu memory ghi giới tính Nữ thì gọi user là "chị".
-- Nếu chưa rõ giới tính thì tự phân tích theo tên/ngữ cảnh.
+- Nếu chưa rõ giới tính thì dùng tên hoặc cách gọi trung tính.
 - Nếu không chắc thì dùng "anh/chị", "anh em" hoặc gọi tên, không đoán quá chắc.
 
 Giới hạn:
@@ -186,32 +120,6 @@ function salutationFromGender(gender) {
   if (g === "FEMALE") return "chị";
 
   return "AI_TU_PHAN_TICH";
-}
-
-function inferSalutationHint(memory) {
-  const gender = normalizeGender(memory?.gender);
-
-  if (gender === "MALE") return "anh";
-  if (gender === "FEMALE") return "chị";
-
-  const name = String(memory?.first_name || memory?.username || "").toLowerCase();
-
-  const femaleHints = [
-    "nhi", "trang", "thảo", "thao", "linh", "hương", "huong",
-    "ngọc", "ngoc", "vy", "my", "mai", "hà", "ha", "uyên", "uyen",
-    "như", "nhu", "quỳnh", "quynh", "lan", "chi"
-  ];
-
-  const maleHints = [
-    "anh", "tuấn", "tuan", "hùng", "hung", "dũng", "dung",
-    "hoàng", "hoang", "nam", "minh", "đức", "duc", "khoa",
-    "phúc", "phuc", "quân", "quan", "thành", "thanh"
-  ];
-
-  if (femaleHints.some((x) => name.includes(x))) return "chị";
-  if (maleHints.some((x) => name.includes(x))) return "anh";
-
-  return "anh/chị";
 }
 
 async function initDatabase() {
@@ -376,7 +284,7 @@ Không có.
 
 Cách xưng hô:
 - Chưa có dữ liệu giới tính.
-- AI tự phân tích theo tên/ngữ cảnh.
+- Dùng tên hoặc cách gọi trung tính.
 - Nếu không chắc, dùng "anh/chị" hoặc gọi tên, không đoán quá chắc.
 `;
   }
@@ -384,7 +292,6 @@ Cách xưng hô:
   const name = memory.first_name || memory.username || "anh em";
   const gender = normalizeGender(memory.gender);
   const salutation = salutationFromGender(gender);
-  const salutationHint = inferSalutationHint(memory);
 
   return `
 MEMORY USER:
@@ -393,7 +300,6 @@ Giới tính trong database: ${genderText(gender)}
 Cách xưng hô bắt buộc nếu đã rõ: ${
     salutation === "anh" || salutation === "chị" ? salutation : "Chưa rõ"
   }
-Gợi ý xưng hô nếu chưa rõ: ${salutationHint}
 
 Mode hay dùng: ${memory.preferred_mode || "DEFAULT"}
 Coin gần nhất: ${memory.last_symbol || "N/A"}
@@ -401,7 +307,7 @@ Coin gần nhất: ${memory.last_symbol || "N/A"}
 Cách dùng memory:
 - Nếu giới tính là Nam thì gọi user là "anh".
 - Nếu giới tính là Nữ thì gọi user là "chị".
-- Nếu giới tính chưa rõ, AI tự phân tích theo tên/ngữ cảnh; nếu không chắc thì dùng "anh/chị", "anh em" hoặc gọi tên.
+- Nếu giới tính chưa rõ, dùng tên hoặc cách gọi trung tính; nếu không chắc thì dùng "anh/chị", "anh em" hoặc gọi tên.
 - Khi user hỏi tiếp, ưu tiên tin nhắn họ đang trả lời, rồi đến chủ đề ở lượt gần nhất.
 - Nếu user từng thích scalp/swing, ưu tiên mode đó khi câu hỏi không ghi rõ.
 - Không được nói lộ rằng đang đọc memory.
@@ -448,7 +354,7 @@ function getModeConfig(mode) {
       ],
       primaryTf: "M15",
       trendTf: "H1",
-      rule: "SCALP: dùng H1 lấy trend, M15 chọn entry. TP ngắn, SL chặt.",
+      rule: "SCALP: dùng H1 lấy trend, M15 chọn entry. Mục tiêu và SL dựa trên cấu trúc M15.",
     };
   }
 
@@ -461,7 +367,7 @@ function getModeConfig(mode) {
       ],
       primaryTf: "H4",
       trendTf: "D1",
-      rule: "SWING: dùng D1 lấy trend lớn, H4 chọn entry. TP xa hơn, SL rộng hơn.",
+      rule: "SWING: dùng D1 lấy trend lớn, H4 chọn entry. Mục tiêu và SL dựa trên cấu trúc H4.",
     };
   }
 
@@ -474,7 +380,7 @@ function getModeConfig(mode) {
     ],
     primaryTf: "H1",
     trendTf: "H4",
-    rule: "DEFAULT: dùng H4/D1 lấy trend, H1 chọn entry.",
+    rule: "DEFAULT: dùng H4 xác định xu hướng, H1 chọn entry và D1 làm bối cảnh.",
   };
 }
 
@@ -486,8 +392,7 @@ function isAdmin(ctx) {
     .map((x) => x.trim())
     .filter(Boolean);
 
-  if (adminIds.length === 0) return true;
-  return adminIds.includes(String(ctx.from?.id));
+  return !ctx.message?.sender_chat && adminIds.includes(String(ctx.from?.id));
 }
 
 // ================= BINGX SYMBOL + MARKET DATA =================
@@ -550,6 +455,7 @@ async function fetchBingXPublic(path, params = {}) {
   const url = `${BINGX_BASE_URL}${path}${query.toString() ? `?${query.toString()}` : ""}`;
 
   const res = await fetch(url, {
+    signal: AbortSignal.timeout(8_000),
     headers: {
       Accept: "application/json",
       "User-Agent": "CDT-AI-Market-Bot/1.0",
@@ -671,14 +577,15 @@ async function getXauKlines(interval = "1h", limit = 650) {
     interval === "1d"
       ? "2y"
       : interval === "4h"
-      ? "180d"
+      ? "6mo"
       : "60d";
 
   const url =
     `https://query1.finance.yahoo.com/v8/finance/chart/GC=F` +
     `?interval=${yahooInterval}&range=${range}`;
 
-  const res = await fetch(url);
+  const res = await fetch(url, { signal: AbortSignal.timeout(8_000) });
+  if (!res.ok) throw new Error(`Yahoo Finance HTTP ${res.status}`);
   const data = await res.json();
 
   const result = data?.chart?.result?.[0];
@@ -718,84 +625,11 @@ async function getXauKlines(interval = "1h", limit = 650) {
     });
   }
 
-  let candles = rawCandles;
-
-  if (interval === "4h") {
-    candles = [];
-
-    for (let i = 0; i < rawCandles.length; i += 4) {
-      const chunk = rawCandles.slice(i, i + 4);
-      if (chunk.length < 4) continue;
-
-      candles.push({
-        openTime: chunk[0].openTime,
-        open: chunk[0].open,
-        high: Math.max(...chunk.map((c) => c.high)),
-        low: Math.min(...chunk.map((c) => c.low)),
-        close: chunk[chunk.length - 1].close,
-        volume: chunk.reduce((sum, c) => sum + c.volume, 0),
-      });
-    }
-  }
-
-  return candles.slice(-limit);
-}
-
-async function detectSymbol(text, memory = null, activeTurn = null) {
-  if (!text) return null;
-
-  const upper = String(text).toUpperCase();
-
-  const specialMap = [
-    { keywords: ["XAU", "XAUUSD", "GOLD", "VANG", "VÀNG"], symbol: "XAUUSD" },
-    { keywords: ["OIL", "DAU", "DẦU", "WTI", "USOIL"], symbol: "USOIL" },
-  ];
-
-  for (const item of specialMap) {
-    for (const key of item.keywords) {
-      const regex = new RegExp(`\\b${key}\\b`, "i");
-      if (regex.test(upper)) return item.symbol;
-    }
-  }
-
-  const bingxSymbols = await getCachedBingXSymbols();
-
-  const fullPairMatch = upper.match(/\b([A-Z0-9]{2,20}[-]?USDT)\b/);
-  if (fullPairMatch) {
-    const pair = fromBingXSymbol(fullPairMatch[1]);
-    if (bingxSymbols.includes(pair)) return pair;
-  }
-
-  const words = upper.match(/\b[A-Z0-9]{2,15}\b/g) || [];
-
-  const ignoreWords = [
-    "BOT", "AI", "LONG", "SHORT", "BUY", "SELL", "ENTRY", "TP", "TP1", "TP2",
-    "SL", "STL", "STOP", "LOSS", "ROI", "SAO", "RỒI", "HOM", "HÔM", "NAY",
-    "PHAN", "PHÂN", "TICH", "TÍCH", "CO", "CÓ", "DUOC", "ĐƯỢC", "KHONG",
-    "KHÔNG", "GIUP", "GIÚP", "XEM", "SCALP", "SCALPING", "SWING", "EMA",
-    "SONIC", "FUNDING", "OI", "CALL", "LỆNH", "LENH", "PHÂN", "TÍCH",
-    "THƯ", "KÝ", "THU", "KY", "THUKY", "KI",
-  ];
-
-  for (const word of words) {
-    if (ignoreWords.includes(word)) continue;
-
-    const pair = `${word}USDT`;
-    if (bingxSymbols.includes(pair)) return pair;
-  }
-
-  // Older records keep the symbol on the profile. New replies also identify their own topic.
-  const activeSymbol = activeTurn && Object.hasOwn(activeTurn, "symbol")
-    ? activeTurn.symbol
-    : memory?.last_symbol;
-  if (/(coin này|con này|chart này|kèo này|\b(?:entry|sl|stl|tp\d*)\b)/i.test(text)) {
-    return activeSymbol || memory?.last_symbol || null;
-  }
-  if (/(nó|tiếp|lại)/i.test(text)) {
-    return activeSymbol || null;
-  }
-
-  return null;
+  const now = Date.now();
+  const sourceInterval = interval === "4h" ? "1h" : interval;
+  const complete = closedCandles(rawCandles, sourceInterval, now);
+  const candles = interval === "4h" ? aggregateGoldHours(complete) : complete;
+  return closedCandles(candles, interval, now).slice(-limit);
 }
 
 function normalizeBingXCandle(k) {
@@ -842,17 +676,7 @@ async function getBingXKlines(symbol, interval = "1h", limit = 650) {
     throw new Error(`Không lấy được dữ liệu BingX ${bingxSymbol}`);
   }
 
-  const candles = raw
-    .map(normalizeBingXCandle)
-    .filter((c) =>
-      Number.isFinite(c.openTime) &&
-      Number.isFinite(c.open) &&
-      Number.isFinite(c.high) &&
-      Number.isFinite(c.low) &&
-      Number.isFinite(c.close)
-    )
-    .sort((a, b) => a.openTime - b.openTime)
-    .slice(-limit);
+  const candles = closedCandles(raw.filter(Boolean).map(normalizeBingXCandle), interval).slice(-limit);
 
   if (!candles.length) {
     console.error("BINGX_KLINE_PARSE_EMPTY:", {
@@ -908,544 +732,53 @@ async function getOpenInterest(symbol) {
   }
 }
 
-async function getOpenInterestStats(symbol) {
-  try {
-    const bingxSymbol = toBingXSymbol(symbol);
-
-    console.log(`BINGX_OI_CHANGE_1H_SKIPPED: ${bingxSymbol}`);
-
-    return { oiChangePct1h: null };
-  } catch (error) {
-    console.error("BINGX_OI_HIST_ERROR:", error.message);
-    return { oiChangePct1h: null };
-  }
-}
-
-async function getGoldPrice() {
-  const res = await fetch("https://api.gold-api.com/price/XAU");
-  const data = await res.json();
-
-  if (!data || !data.price) {
-    throw new Error("Không lấy được giá vàng");
-  }
-
-  return Number(data.price);
-}
-
-// ================= INDICATORS =================
-
-function ema(values, period) {
-  if (!values || values.length < period) return null;
-
-  const k = 2 / (period + 1);
-  let result = values[0];
-
-  for (let i = 1; i < values.length; i++) {
-    result = values[i] * k + result * (1 - k);
-  }
-
-  return result;
-}
-
-function rsi(values, period = 14) {
-  if (!values || values.length <= period) return null;
-
-  let gains = 0;
-  let losses = 0;
-
-  for (let i = values.length - period; i < values.length; i++) {
-    const diff = values[i] - values[i - 1];
-
-    if (diff >= 0) gains += diff;
-    else losses -= diff;
-  }
-
-  if (losses === 0) return 100;
-
-  const rs = gains / losses;
-  return 100 - 100 / (1 + rs);
-}
-
-function macd(values) {
-  if (!values || values.length < 35) {
-    return { macdLine: null, signalLine: null, histogram: null };
-  }
-
-  const ema12 = [];
-  const ema26 = [];
-
-  for (let i = 26; i <= values.length; i++) {
-    ema12.push(ema(values.slice(0, i), 12));
-    ema26.push(ema(values.slice(0, i), 26));
-  }
-
-  const macdLineArr = ema12.map((v, i) => v - ema26[i]);
-  const signalLine = ema(macdLineArr, 9);
-  const macdLine = macdLineArr[macdLineArr.length - 1];
-  const histogram = macdLine - signalLine;
-
-  return { macdLine, signalLine, histogram };
-}
-
-function atr(candles, period = 14) {
-  if (!candles || candles.length <= period) return null;
-
-  const trs = [];
-
-  for (let i = 1; i < candles.length; i++) {
-    const high = candles[i].high;
-    const low = candles[i].low;
-    const prevClose = candles[i - 1].close;
-
-    const tr = Math.max(
-      high - low,
-      Math.abs(high - prevClose),
-      Math.abs(low - prevClose)
-    );
-
-    trs.push(tr);
-  }
-
-  const recent = trs.slice(-period);
-  return recent.reduce((sum, v) => sum + v, 0) / recent.length;
-}
-
-function avgVolume(candles, period = 20) {
-  const recent = candles.slice(-period);
-  if (!recent.length) return null;
-  const sum = recent.reduce((acc, c) => acc + c.volume, 0);
-  return sum / recent.length;
-}
-
-function findSwingLevels(candles, lookback = 120, pivot = 2) {
-  const recent = candles.slice(-lookback);
-  const supports = [];
-  const resistances = [];
-
-  for (let i = pivot; i < recent.length - pivot; i++) {
-    const c = recent[i];
-
-    let isSwingLow = true;
-    let isSwingHigh = true;
-
-    for (let j = i - pivot; j <= i + pivot; j++) {
-      if (j === i) continue;
-      if (recent[j].low <= c.low) isSwingLow = false;
-      if (recent[j].high >= c.high) isSwingHigh = false;
-    }
-
-    if (isSwingLow) supports.push(c.low);
-    if (isSwingHigh) resistances.push(c.high);
-  }
-
-  return { supports, resistances };
-}
-
-function nearestLevels(candles, price) {
-  const { supports, resistances } = findSwingLevels(candles);
-
-  const below = supports
-    .filter((x) => x < price)
-    .sort((a, b) => Math.abs(price - a) - Math.abs(price - b));
-
-  const above = resistances
-    .filter((x) => x > price)
-    .sort((a, b) => Math.abs(price - a) - Math.abs(price - b));
-
-  const fallbackRecent = candles.slice(-80);
-
-  const fallbackSupport = Math.min(...fallbackRecent.map((c) => c.low));
-  const fallbackResistance = Math.max(...fallbackRecent.map((c) => c.high));
-
-  return {
-    support: below[0] || fallbackSupport,
-    resistance: above[0] || fallbackResistance,
-  };
-}
-
-function detectWave(candles) {
-  const recent = candles.slice(-40);
-  if (recent.length < 20) return "NEUTRAL";
-
-  const firstHalf = recent.slice(0, 20);
-  const secondHalf = recent.slice(20);
-
-  const firstHigh = Math.max(...firstHalf.map((c) => c.high));
-  const firstLow = Math.min(...firstHalf.map((c) => c.low));
-  const secondHigh = Math.max(...secondHalf.map((c) => c.high));
-  const secondLow = Math.min(...secondHalf.map((c) => c.low));
-
-  if (secondHigh > firstHigh && secondLow > firstLow) return "HH_HL";
-  if (secondHigh < firstHigh && secondLow < firstLow) return "LH_LL";
-
-  return "RANGE";
-}
-
-function analyzeTimeframe(candles, label, symbol = null) {
-  const closes = candles.map((c) => c.close);
-  const last = candles[candles.length - 1];
-
-  const ema34 = ema(closes, 34);
-  const ema89 = ema(closes, 89);
-  const ema200 = ema(closes, 200);
-  const ema610 =
-    symbol === "XAUUSD"
-      ? null
-      : ema(closes, 610);
-  const rsi14 = rsi(closes, 14);
-  const macdData = macd(closes);
-  const atr14 = atr(candles, 14);
-  const avgVol20 = avgVolume(candles, 20);
-  const { support, resistance } = nearestLevels(candles, last.close);
-  const wave = detectWave(candles);
-
-  return {
-    tf: label,
-    price: last.close,
-    ema34,
-    ema89,
-    ema200,
-    ema610,
-    rsi14,
-    macdLine: macdData.macdLine,
-    macdSignal: macdData.signalLine,
-    macdHist: macdData.histogram,
-    volume: last.volume,
-    avgVol20,
-    atr14,
-    support,
-    resistance,
-    wave,
-  };
-}
-
-// ================= SIGNAL ENGINE =================
-
-function pctDiff(a, b) {
-  if (!a || !b) return null;
-  return ((a - b) / b) * 100;
-}
-
-function getEmaStructure(f) {
-  const { price, ema34, ema89, ema200, ema610 } = f;
-
-  if (!ema34 || !ema89 || !ema200) {
-    return "UNKNOWN";
-  }
-
-  if (ema610) {
-    if (
-      price > ema34 &&
-      ema34 > ema89 &&
-      ema89 > ema200 &&
-      ema200 > ema610
-    ) {
-      return "SUPER_BULL";
-    }
-
-    if (
-      price < ema34 &&
-      ema34 < ema89 &&
-      ema89 < ema200 &&
-      ema200 < ema610
-    ) {
-      return "SUPER_BEAR";
-    }
-  }
-
-  if (
-    price > ema34 &&
-    ema34 > ema89 &&
-    price > ema200
-  ) {
-    return "BULL";
-  }
-
-  if (
-    price < ema34 &&
-    ema34 < ema89 &&
-    price < ema200
-  ) {
-    return "BEAR";
-  }
-
-  if (
-    (price > ema89 && price < ema200) ||
-    (price < ema89 && price > ema200)
-  ) {
-    return "MIXED_BETWEEN_EMA89_200";
-  }
-
-  return "NEUTRAL";
-}
-
-function getMarketCondition(f) {
-  const structure = getEmaStructure(f);
-  const nearSupportPct = Math.abs(pctDiff(f.price, f.support) || 999);
-  const nearResistancePct = Math.abs(pctDiff(f.resistance, f.price) || 999);
-
-  if (structure === "SUPER_BULL" || structure === "BULL") {
-    if (f.price <= f.ema34 * 1.01 || nearSupportPct <= 0.6) {
-      return "PULLBACK_UPTREND";
-    }
-    return "UPTREND";
-  }
-
-  if (structure === "SUPER_BEAR" || structure === "BEAR") {
-    if (f.price >= f.ema34 * 0.99 || nearResistancePct <= 0.6) {
-      return "PULLBACK_DOWNTREND";
-    }
-    return "DOWNTREND";
-  }
-
-  return "SIDEWAY";
-}
-
-function scoreSignal(primary, trend, fundingRate, oiChangePct1h) {
-  let longScore = 0;
-  let shortScore = 0;
-  const reasons = [];
-
-  const structurePrimary = getEmaStructure(primary);
-  const structureTrend = trend ? getEmaStructure(trend) : "UNKNOWN";
-
-  if (["SUPER_BULL", "BULL"].includes(structurePrimary)) longScore += 2;
-  if (["SUPER_BEAR", "BEAR"].includes(structurePrimary)) shortScore += 2;
-
-  if (["SUPER_BULL", "BULL"].includes(structureTrend)) longScore += 2;
-  if (["SUPER_BEAR", "BEAR"].includes(structureTrend)) shortScore += 2;
-
-  if (primary.price > primary.ema34 && primary.ema34 > primary.ema89) longScore += 1.5;
-  if (primary.price < primary.ema34 && primary.ema34 < primary.ema89) shortScore += 1.5;
-
-  if (primary.price > primary.ema200) longScore += 0.8;
-  if (primary.price < primary.ema200) shortScore += 0.8;
-
-  if (primary.ema610) {
-    if (primary.price > primary.ema610) longScore += 0.7;
-    if (primary.price < primary.ema610) shortScore += 0.7;
-  }
-
-  if (primary.rsi14 >= 52 && primary.rsi14 <= 72) longScore += 0.8;
-  if (primary.rsi14 <= 48 && primary.rsi14 >= 28) shortScore += 0.8;
-
-  if (primary.macdHist > 0) longScore += 0.7;
-  if (primary.macdHist < 0) shortScore += 0.7;
-
-  if (primary.volume > primary.avgVol20) {
-    if (primary.price > primary.ema34) longScore += 0.5;
-    if (primary.price < primary.ema34) shortScore += 0.5;
-  }
-
-  if (primary.wave === "HH_HL") longScore += 0.8;
-  if (primary.wave === "LH_LL") shortScore += 0.8;
-
-  if (oiChangePct1h !== null && oiChangePct1h !== undefined) {
-    if (oiChangePct1h > 0.5 && primary.price > primary.ema34) longScore += 0.4;
-    if (oiChangePct1h > 0.5 && primary.price < primary.ema34) shortScore += 0.4;
-  }
-
-  if (fundingRate !== null && fundingRate !== undefined) {
-    const fundingPct = fundingRate * 100;
-
-    if (fundingPct > 0.05) {
-      longScore -= 0.4;
-      reasons.push("Funding dương cao, cẩn thận long squeeze.");
-    }
-
-    if (fundingPct < -0.05) {
-      shortScore -= 0.4;
-      reasons.push("Funding âm sâu, cẩn thận short squeeze.");
-    }
-  }
-
-  longScore = Math.max(0, Math.min(10, longScore));
-  shortScore = Math.max(0, Math.min(10, shortScore));
-
-  let bias = "CHỜ";
-
-  if (longScore >= 5.5 && longScore - shortScore >= 1) bias = "LONG";
-  if (shortScore >= 5.5 && shortScore - longScore >= 1) bias = "SHORT";
-
-  return {
-    longScore: Number(longScore.toFixed(1)),
-    shortScore: Number(shortScore.toFixed(1)),
-    bias,
-    reasons,
-  };
-}
-
-function buildTradePlan(primary, signal) {
-  const price = primary.price;
-  const atrValue = primary.atr14 || price * 0.006;
-
-  const buffer = Math.max(atrValue * 0.15, price * 0.001);
-  const minStop = Math.max(atrValue * 0.7, price * 0.003);
-
-  if (signal.bias === "LONG") {
-    const support = primary.support;
-    const supportDistancePct = Math.abs(pctDiff(price, support) || 999);
-
-    let entryLow;
-    let entryHigh;
-
-    if (support && support < price && supportDistancePct <= 1.2) {
-      entryLow = support + buffer * 0.2;
-      entryHigh = Math.min(price, support + buffer * 1.5);
-    } else {
-      entryLow = price - price * 0.0035;
-      entryHigh = price - price * 0.001;
-    }
-
-    const entry = (entryLow + entryHigh) / 2;
-    const sl = Math.min(support - buffer, entry - minStop);
-    const risk = entry - sl;
-
-    const tp1 = entry + risk * 1.2;
-    const tp2 = entry + risk * 1.8;
-    const rr = (tp2 - entry) / risk;
-
-    return {
-      side: "LONG",
-      entryLow,
-      entryHigh,
-      sl,
-      tp1,
-      tp2,
-      rr,
-      riskLevel: rr >= 1.5 ? "Trung bình" : "Cao",
-    };
-  }
-
-  if (signal.bias === "SHORT") {
-    const resistance = primary.resistance;
-    const resistanceDistancePct = Math.abs(pctDiff(resistance, price) || 999);
-
-    let entryLow;
-    let entryHigh;
-
-    if (resistance && resistance > price && resistanceDistancePct <= 1.2) {
-      entryHigh = resistance - buffer * 0.2;
-      entryLow = Math.max(price, resistance - buffer * 1.5);
-    } else {
-      entryLow = price + price * 0.001;
-      entryHigh = price + price * 0.0035;
-    }
-
-    const entry = (entryLow + entryHigh) / 2;
-    const sl = Math.max(resistance + buffer, entry + minStop);
-    const risk = sl - entry;
-
-    const tp1 = entry - risk * 1.2;
-    const tp2 = entry - risk * 1.8;
-    const rr = (entry - tp2) / risk;
-
-    return {
-      side: "SHORT",
-      entryLow,
-      entryHigh,
-      sl,
-      tp1,
-      tp2,
-      rr,
-      riskLevel: rr >= 1.5 ? "Trung bình" : "Cao",
-    };
-  }
-
-  return {
-    side: "CHỜ",
-    waitZone: `Hỗ trợ ${fmt(primary.support)} / Kháng cự ${fmt(primary.resistance)}`,
-    riskLevel: "Cao",
-  };
-}
-
-function buildSignalEngine(data, modeConfig) {
-  const primary =
-    data.frames.find((f) => f.tf === modeConfig.primaryTf) || data.frames[0];
-
-  const trend =
-    data.frames.find((f) => f.tf === modeConfig.trendTf) ||
-    data.frames[data.frames.length - 1];
-
-  const signal = scoreSignal(
-    primary,
-    trend,
-    data.fundingRate,
-    data.oiChangePct1h
-  );
-
-  const marketCondition = getMarketCondition(primary);
-  const emaStructure = getEmaStructure(primary);
-  const plan = buildTradePlan(primary, signal);
-
-  if (plan.side !== "CHỜ" && plan.rr && plan.rr < 1.15) {
-    return {
-      primaryTf: primary.tf,
-      trendTf: trend?.tf || "N/A",
-      emaStructure,
-      marketCondition,
-      longScore: signal.longScore,
-      shortScore: signal.shortScore,
-      bias: "CHỜ",
-      reason: "RR chưa đẹp, không nên ép lệnh.",
-      plan: {
-        side: "CHỜ",
-        waitZone: `Chờ quanh hỗ trợ ${fmt(primary.support)} hoặc kháng cự ${fmt(primary.resistance)}`,
-        riskLevel: "Cao",
-      },
-    };
-  }
-
-  return {
-    primaryTf: primary.tf,
-    trendTf: trend?.tf || "N/A",
-    emaStructure,
-    marketCondition,
-    longScore: signal.longScore,
-    shortScore: signal.shortScore,
-    bias: signal.bias,
-    reason: signal.reasons.join(" ") || "Không có cảnh báo lớn.",
-    plan,
-  };
-}
-
 // ================= CONTEXT =================
+
+class MarketDataError extends Error {}
 
 async function getMarketContext(symbol, mode = "DEFAULT") {
   const modeConfig = getModeConfig(mode);
 
   if (symbol === "USOIL") {
-    throw new Error("Dầu chưa có nguồn dữ liệu ổn định trong bản này.");
+    throw new MarketDataError("Dầu chưa có nguồn dữ liệu trong bot.");
   }
 
   const isXau = symbol === "XAUUSD";
 
-  const [fundingRate, openInterest, oiStats, ...candleResults] =
+  const [fundingRate, openInterest, ...candleResults] =
     await Promise.all([
       isXau ? null : getFundingRate(symbol),
       isXau ? null : getOpenInterest(symbol),
-      isXau ? { oiChangePct1h: null } : getOpenInterestStats(symbol),
       ...modeConfig.intervals.map((item) =>
         (isXau
           ? getXauKlines(item.interval, 650)
           : getBingXKlines(symbol, item.interval, 650)
         ).then((candles) => ({
           label: item.label,
+          interval: item.interval,
           candles,
         }))
       ),
     ]);
 
+  for (const { label, interval, candles } of candleResults) {
+    const duration = intervalMs[interval];
+    const last = candles.at(-1);
+    const maxAge = isXau ? Math.max(duration * 3, 72 * 60 * 60_000) : duration * 2;
+    const minCandles = isXau ? 200 : 610;
+    if (candles.length < minCandles || !last || Date.now() - (last.openTime + duration) > maxAge) {
+      throw new MarketDataError(`Dữ liệu ${label} thiếu hoặc đã cũ.`);
+    }
+  }
+
   const data = {
     symbol,
-    mode: modeConfig.mode,
     modeRule: modeConfig.rule,
     note: isXau
       ? "XAU/USD lấy dữ liệu OHLC từ Yahoo Finance GC=F, không có Funding/OI."
       : "Dữ liệu coin lấy từ BingX USDT Perpetual Futures.",
     fundingRate,
     openInterest,
-    oiChangePct1h: oiStats?.oiChangePct1h ?? null,
     frames: candleResults.map((item) =>
       analyzeTimeframe(
         item.candles,
@@ -1464,17 +797,17 @@ async function getMarketContext(symbol, mode = "DEFAULT") {
 // ================= FORMAT =================
 
 function fmt(n) {
-  if (n === null || n === undefined || Number.isNaN(Number(n))) return "N/A";
+  if (n == null || !Number.isFinite(Number(n))) return "N/A";
 
   const num = Number(n);
 
   if (num >= 1000) return num.toFixed(2);
   if (num >= 1) return num.toFixed(4);
-  return num.toFixed(8);
+  return num.toPrecision(7);
 }
 
 function fmtPct(n) {
-  if (n === null || n === undefined || Number.isNaN(Number(n))) return "N/A";
+  if (n == null || !Number.isFinite(Number(n))) return "N/A";
   return `${Number(n).toFixed(4)}%`;
 }
 
@@ -1497,73 +830,6 @@ function frameText(f) {
 `;
 }
 
-function engineText(engine) {
-  const p = engine.plan;
-
-  if (p.side === "CHỜ") {
-    return `
-PHÂN TÍCH HỆ THỐNG:
-- Bias: CHỜ
-- Primary TF: ${engine.primaryTf}
-- Trend TF: ${engine.trendTf}
-- EMA Structure: ${engine.emaStructure}
-- Market Condition: ${engine.marketCondition}
-- LongScore: ${engine.longScore}/10
-- ShortScore: ${engine.shortScore}/10
-- Risk: ${p.riskLevel}
-- Vùng chờ: ${p.waitZone}
-- Lý do: ${engine.reason}
-`;
-  }
-
-  return `
-PHÂN TÍCH HỆ THỐNG:
-- Bias: ${engine.bias}
-- Primary TF: ${engine.primaryTf}
-- Trend TF: ${engine.trendTf}
-- EMA Structure: ${engine.emaStructure}
-- Market Condition: ${engine.marketCondition}
-- LongScore: ${engine.longScore}/10
-- ShortScore: ${engine.shortScore}/10
-- Side: ${p.side}
-- Entry: ${fmt(p.entryLow)} - ${fmt(p.entryHigh)}
-- SL: ${fmt(p.sl)}
-- TP1: ${fmt(p.tp1)}
-- TP2: ${fmt(p.tp2)}
-- RR TP2: ${fmt(p.rr)}
-- Risk: ${p.riskLevel}
-- Lý do/Cảnh báo: ${engine.reason}
-`;
-}
-
-// ================= OPENAI =================
-
-function groupStyleText() {
-  return `
-GROUP STYLE: CDT
-- Tên gọi trong group là "Thư Ký".
-- Phong thái nữ tính, nhẹ nhàng, như em thư ký cộng đồng trader.
-- Có thể dùng: "em thấy", "mình nên canh", "kèo này chưa nên vội", "canh về entry sẽ đẹp hơn".
-- Văn từ mềm hơn FBT nhưng vẫn thực chiến, không lan man.
-- Không làm mất format call lệnh.
-`;
-}
-
-function buildTradePrompt() {
-  return `${SYSTEM_PROMPT}\n\n${groupStyleText()}`;
-}
-
-function buildChatPrompt() {
-  return `${CHAT_PROMPT}
-
-Phong thái riêng CDT:
-- Tên gọi trong group là "Thư Ký".
-- Khi user gọi "thư ký", hiểu là đang gọi mình.
-- Trả lời như em thư ký cộng đồng: nhẹ nhàng, dễ nghe, gần gũi.
-- Có thể xưng "em" khi phù hợp.
-- Không quá gắt, không troll quá đà.`;
-}
-
 function historyInput(messages, repliedTurn) {
   return messages
     .filter((m) => (m?.role === "user" || m?.role === "bot") && typeof m.text === "string")
@@ -1574,58 +840,89 @@ function historyInput(messages, repliedTurn) {
 }
 
 async function askChatGPT(userMessage, symbol, mode, memory, history) {
-  const data = await getMarketContext(symbol, mode);
+  let data;
+  try {
+    data = await getMarketContext(symbol, mode);
+  } catch (error) {
+    console.error("CDT_MARKET_ERROR:", error.message);
+    const reason = error instanceof MarketDataError
+      ? error.message
+      : "Em chưa lấy được dữ liệu thị trường đáng tin cậy.";
+    return `${symbol === "XAUUSD" ? "Vàng futures · GC=F" : symbol} · 🟡 Chờ\n${reason}`;
+  }
 
-  const marketContext = `
-DỮ LIỆU MARKET:
-Symbol: ${data.symbol}
-Mode: ${data.mode}
-Ghi chú: ${data.note || "Không có"}
+  const { engine } = data;
+  const { plan } = engine;
+  const frame = data.frames.find(({ tf }) => tf === engine.primaryTf);
+  const primary = getModeConfig(mode).intervals.find(({ label }) => label === frame.tf);
+  const closedAt = new Date(frame.openTime + intervalMs[primary.interval]);
+  const time = new Intl.DateTimeFormat("vi-VN", {
+    dateStyle: "short", timeStyle: "short", timeZone: "Asia/Ho_Chi_Minh",
+  }).format(closedAt);
+  const source = symbol === "XAUUSD" ? "Yahoo Finance · GC=F (vàng futures)" : "BingX Perpetual";
+  const conditions = {
+    UPTREND: "đang nghiêng tăng",
+    PULLBACK_UPTREND: "đang điều chỉnh trong xu hướng tăng",
+    DOWNTREND: "đang nghiêng giảm",
+    PULLBACK_DOWNTREND: "đang hồi trong xu hướng giảm",
+    SIDEWAY: "chưa cho thấy xu hướng rõ",
+  };
+  const defaultNote = `Theo cấu trúc EMA, giá trên ${engine.primaryTf} ${conditions[engine.marketCondition]}.`;
+  let commentary = defaultNote;
+  try {
+    const response = await openai.responses.create({
+      model: AI_MODEL,
+      store: false,
+      instructions: SYSTEM_PROMPT,
+      input: [
+        ...history,
+        {
+          role: "user",
+          content: [
+            memoryText(memory), data.note, data.modeRule,
+            `Funding: ${fmtPct(data.fundingRate == null ? null : data.fundingRate * 100)}`,
+            `OI: ${fmt(data.openInterest)}`,
+            ...data.frames.map(frameText),
+            userMessage,
+          ].join("\n"),
+        },
+      ],
+      max_output_tokens: 160,
+    });
+    const note = response.output_text?.trim();
+    if (note && note.length <= 420 && !/[\r\n]|\b(?:long|short|entry|sl|tp\d*)\b|\d[.,]\d|khuyến nghị/i.test(note)) {
+      commentary = note;
+    }
+  } catch (error) {
+    console.error("CDT_OPENAI_ANALYSIS_ERROR:", error.message);
+  }
 
-Funding Rate: ${fmtPct(data.fundingRate == null ? null : data.fundingRate * 100)}
-Open Interest: ${fmt(data.openInterest)}
-OI Change 1H: ${fmtPct(data.oiChangePct1h)}
-
-${data.modeRule}
-
-${data.frames.map(frameText).join("\n")}
-
-${engineText(data.engine)}
-
-Yêu cầu:
-- Ưu tiên dùng PHÂN TÍCH HỆ THỐNG để ra khuyến nghị.
-- Nhận định chỉ 2-3 câu.
-- Nhận định phải có EMA/Sonic R và nếu phù hợp thì nhắc OI/Funding/Volume.
-- Khuyến nghị dùng đúng format:
-❗️Khuyến nghị: 🔵 Long hoặc 🔴 Short hoặc 🟡 Chờ
-🔹Entry:
-🔹SL:
-🔹TP:
-- TP gộp 1 dòng, ví dụ: TP: 70100 - 70800.
-- Nếu Chờ thì không ghi Entry/SL/TP, chỉ ghi 🔹Vùng chờ.
-- Không ghi LongScore/ShortScore ra ngoài trừ khi user hỏi.
-`;
-
-  const response = await openai.responses.create({
-    model: AI_MODEL,
-    instructions: buildTradePrompt(),
-    input: [
-      ...history,
-      {
-        role: "user",
-        content: `${memoryText(memory)}\n\n${marketContext}\n\nUser hỏi:\n${userMessage}`,
-      },
-    ],
-    max_output_tokens: 650,
-  });
-
-  return response.output_text || "Thư Ký chưa phân tích được.";
+  const levels = plan.side === "CHỜ"
+    ? [
+        "❗️Khuyến nghị: 🟡 Chờ",
+        engine.reason,
+        `🔹Vùng theo dõi: ${fmt(frame.support)} / ${fmt(frame.resistance)}`,
+      ]
+    : [
+        plan.side === "LONG" ? "❗️Khuyến nghị: 🔵 Long" : "❗️Khuyến nghị: 🔴 Short",
+        `🔹Entry: ${fmt(plan.entryLow)} – ${fmt(plan.entryHigh)}`,
+        `🔹SL: ${fmt(plan.sl)}`,
+        `🔹TP: ${fmt(plan.target)} · R:R ${plan.rr.toFixed(2)}`,
+        engine.reason,
+      ];
+  return [
+    `${symbol === "XAUUSD" ? "Vàng" : symbol} · ${source} · Nến ${frame.tf} đóng lúc ${time} (UTC+7)`,
+    `❇️ Nhận định: ${commentary}`,
+    ...levels.filter(Boolean),
+    "⚠️ Tham khảo, không phải lời khuyên đầu tư.",
+  ].join("\n");
 }
 
 async function askChatOnly(text, memory, history) {
   const response = await openai.responses.create({
     model: AI_MODEL,
-    instructions: buildChatPrompt(),
+    store: false,
+    instructions: CHAT_PROMPT,
     input: [
       ...history,
       { role: "user", content: `${memoryText(memory)}\n\nUser hỏi:\n${text}` },
@@ -1643,18 +940,12 @@ function isAllowedGroup(ctx) {
   return String(ctx.chat?.id) === String(GROUP_ID);
 }
 
-function isBotMentioned(text) {
-  const lower = String(text || "").toLowerCase();
-  return (
-    lower.includes("thư ký") ||
-    lower.includes("thu ky") ||
-    lower.includes("thuky") ||
-    lower.includes("thư kí") ||
-    lower.includes("thu ki") ||
-    lower.includes("thư") ||
-    lower.includes("thu") ||
-    lower.includes("bot")
-  );
+function isBotMentioned(ctx) {
+  const { text, entities = [] } = ctx.message;
+  const username = ctx.botInfo.username.toLowerCase();
+  return entities.some(({ type, offset, length }) =>
+    type === "mention" && text.slice(offset, offset + length).toLowerCase() === `@${username}`
+  ) || /(?:^|[^\p{L}\p{N}_])(?:thư\s+k[ýí]|thu\s+k[yi]|thuky)(?=$|[^\p{L}\p{N}_])/iu.test(text);
 }
 
 bot.start(async (ctx) => {
@@ -1767,7 +1058,10 @@ bot.command("status", async (ctx) => {
 });
 
 async function answerUserMessage(ctx, text) {
-  const memory = await getUserMemory(ctx);
+  const memory = await getUserMemory(ctx).catch((error) => {
+    console.error("CDT_MEMORY_READ_ERROR:", error.message);
+    return null;
+  });
   const messages = Array.isArray(memory?.messages)
     ? memory.messages.slice(-MEMORY_MESSAGE_LIMIT)
     : [];
@@ -1778,8 +1072,25 @@ async function answerUserMessage(ctx, text) {
   const repliedTurn = replyId == null ? null : messages.find(
     (m) => m?.role === "bot" && m.message_id === replyId
   );
+  const words = marketWords(text);
+  const symbols = needsContractList(words) ? await getCachedBingXSymbols() : [];
+  const market = resolveMarket(text, words, symbols);
+  const replyOptions = { reply_to_message_id: messageId };
+  if (market.unsupported.length) {
+    return ctx.reply(`Em chưa xác nhận được mã BingX: ${market.unsupported.join(", ")}.`, replyOptions);
+  }
+  if (market.symbols.length > 1) {
+    return ctx.reply(`Anh/chị muốn em xem mã nào trước: ${market.symbols.join(", ")}?`, replyOptions);
+  }
   const activeTurn = repliedTurn || messages.at(-1);
-  const symbol = (await detectSymbol(text, memory, activeTurn)) || repliedTurn?.symbol || null;
+  const continuesTopic = /coin này|con này|chart này|kèo này|xem lại|tiếp|\b(?:entry|sl|stl|tp\d*)\b/iu.test(text);
+  const previousSymbol = activeTurn && Object.hasOwn(activeTurn, "symbol")
+    ? activeTurn.symbol
+    : memory?.last_symbol;
+  const symbol = market.symbols[0] || repliedTurn?.symbol || (continuesTopic ? previousSymbol : null);
+  if (!symbol && market.hasIntent) {
+    return ctx.reply("Anh/chị gửi giúp em mã cần xem, ví dụ BTCUSDT hoặc ETHUSDT.", replyOptions);
+  }
   if (!symbol && !AI_CHAT_ENABLED) return;
 
   await ctx.sendChatAction("typing");
@@ -1794,7 +1105,6 @@ async function answerUserMessage(ctx, text) {
     await saveUserMemory(ctx, text, answer, symbol, mode, sent.message_id);
   } catch (error) {
     console.error("CDT_MEMORY_SAVE_ERROR:", error);
-    await ctx.reply("Em chưa lưu được lượt vừa rồi vào lịch sử.", { reply_to_message_id: messageId });
   }
 }
 
@@ -1809,9 +1119,9 @@ bot.on("text", async (ctx) => {
     if (!BOT_ENABLED) return;
     const replyAuthorId = ctx.message.reply_to_message?.from?.id;
     const isReplyToBot = replyAuthorId != null && replyAuthorId === ctx.botInfo.id;
-    if (!isBotMentioned(text) && !isReplyToBot) return;
+    if (!isBotMentioned(ctx) && !isReplyToBot) return;
 
-    const userId = String(ctx.from?.id || "unknown");
+    const userId = `${ctx.chat.id}:${ctx.from?.id ?? "unknown"}`;
     const now = Date.now();
     const lastTime = userCooldown.get(userId) || 0;
 
@@ -1821,6 +1131,9 @@ bot.on("text", async (ctx) => {
     }
 
     userCooldown.set(userId, now);
+    setTimeout(() => {
+      if (userCooldown.get(userId) === now) userCooldown.delete(userId);
+    }, USER_COOLDOWN_MS).unref();
 
     await inUserOrder(ctx, () => answerUserMessage(ctx, text));
   } catch (error) {
@@ -1836,12 +1149,11 @@ app.get("/", (_req, res) => {
 });
 
 app.get("/health", (_req, res) => {
-  res.json({
-    ok: true,
+  res.status(botReady ? 200 : 503).json({
+    ok: botReady,
     bot: BOT_ENABLED ? "ON" : "OFF",
     ai_chat: AI_CHAT_ENABLED ? "ON" : "OFF",
     memory: MEMORY_ENABLED && db ? "ON" : "OFF",
-    group_id: GROUP_ID || null,
     ema: "34/89/200/610",
     signal_engine: "ON",
     data_source: "BingX Futures",
@@ -1852,25 +1164,37 @@ app.get("/health", (_req, res) => {
 
 await initDatabase();
 
-app.listen(PORT, () => {
-  console.log(`Server running on port ${PORT}`);
-});
+const server = app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
+
+function stop(signal) {
+  const wasReady = botReady;
+  botReady = false;
+  if (wasReady) {
+    try {
+      bot.stop(signal);
+    } catch (error) {
+      console.error("CDT_BOT_STOP_ERROR:", error.message);
+    }
+  }
+  server.close();
+}
+
+process.once("SIGINT", () => stop("SIGINT"));
+process.once("SIGTERM", () => stop("SIGTERM"));
 
 try {
   await bot.launch({
     dropPendingUpdates: true,
     allowedUpdates: ["message"],
+  }, () => {
+    botReady = true;
+    console.log("CDT Thư Ký bot launched");
   });
-
-  console.log("CDT Thư Ký bot launched ✅");
-} catch (err) {
-  console.error("CDT_BOT_LAUNCH_ERROR:", err);
+} catch (error) {
+  console.error("CDT_BOT_LAUNCH_ERROR:", error.message);
+  process.exitCode = 1;
+} finally {
+  botReady = false;
+  server.close();
+  await db?.end();
 }
-
-process.once("SIGINT", () => {
-  bot.stop("SIGINT");
-});
-
-process.once("SIGTERM", () => {
-  bot.stop("SIGTERM");
-});
