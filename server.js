@@ -3,7 +3,7 @@ import { Telegraf } from "telegraf";
 import OpenAI from "openai";
 import dotenv from "dotenv";
 import pg from "pg";
-import { marketWords, needsContractList, resolveMarket } from "./lib/symbols.js";
+import { hasBotName, marketWords, needsContractList, resolveMarket } from "./lib/symbols.js";
 import { analyzeTimeframe, buildSignalEngine } from "./lib/analysis.js";
 import { aggregateGoldHours, closedCandles, intervalMs } from "./lib/market-candles.js";
 
@@ -945,7 +945,7 @@ function isBotMentioned(ctx) {
   const username = ctx.botInfo.username.toLowerCase();
   return entities.some(({ type, offset, length }) =>
     type === "mention" && text.slice(offset, offset + length).toLowerCase() === `@${username}`
-  ) || /(?:^|[^\p{L}\p{N}_])(?:thư\s+k[ýí]|thu\s+k[yi]|thuky)(?=$|[^\p{L}\p{N}_])/iu.test(text);
+  ) || hasBotName(text);
 }
 
 bot.start(async (ctx) => {

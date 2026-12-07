@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { buildTradePlan } from "../lib/trade-plan.js";
 import { aggregateGoldHours, closedCandles, intervalMs } from "../lib/market-candles.js";
-import { marketWords, resolveMarket } from "../lib/symbols.js";
+import { hasBotName, marketWords, resolveMarket } from "../lib/symbols.js";
 
 const bullish = { price: 100, atr14: 2, support: 99, resistance: 104 };
 const bearish = { price: 100, atr14: 2, support: 96, resistance: 101 };
@@ -50,4 +50,15 @@ test("recognizes explicit tickers without picking symbols out of small talk", ()
   assert.deepEqual(resolve("Thư Ký, btc?").symbols, ["BTCUSDT"]);
   assert.deepEqual(resolve("Thư Ký phân tích btc giúp em").symbols, ["BTCUSDT"]);
   assert.deepEqual(resolve("Thư Ký xem vàng").symbols, ["XAUUSD"]);
+});
+
+test("accepts short Vietnamese calls at the start or after a greeting", () => {
+  for (const message of ["thư", "hi thư", "Hi thu!", "thư ơi", "Chào Thư", "Thư xem BTC", "cho hỏi Thư Ký"]) {
+    assert.equal(hasBotName(message), true, message);
+  }
+  for (const message of ["thương quá", "thuộc nhóm", "hôm nay thứ hai", "mình gửi thư rồi", "mùa thu đẹp"]) {
+    assert.equal(hasBotName(message), false, message);
+  }
+  assert.deepEqual(marketWords("hi thư"), []);
+  assert.deepEqual(marketWords("thư xem BTC"), ["xem", "BTC"]);
 });
