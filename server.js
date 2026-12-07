@@ -1,3 +1,4 @@
+import { detectTradeMode, explicitTradeMode, getModeConfig, isTradeModifier } from "./lib/trade-mode.js";
 import express from "express";
 import { Telegraf } from "telegraf";
 import OpenAI from "openai";
@@ -227,7 +228,7 @@ async function saveUserMemory(ctx, userText, botAnswer, symbol, mode, botMessage
       String(ctx.from.id),
       ctx.from.username || null,
       ctx.from.first_name || null,
-      mode,
+      mode === "SCALP" || mode === "SWING" ? mode : null,
       symbol,
       JSON.stringify(turn),
       MEMORY_MESSAGE_LIMIT,
@@ -312,76 +313,6 @@ Cách dùng memory:
 - Nếu user từng thích scalp/swing, ưu tiên mode đó khi câu hỏi không ghi rõ.
 - Không được nói lộ rằng đang đọc memory.
 `;
-}
-
-// ================= MODE =================
-
-function detectTradeMode(text, memory = null, replyMode = null) {
-  const lower = String(text || "").toLowerCase();
-
-  if (
-    lower.includes("scalp") ||
-    lower.includes("scalping") ||
-    lower.includes("lướt") ||
-    lower.includes("luot") ||
-    lower.includes("đánh nhanh") ||
-    lower.includes("danh nhanh")
-  ) {
-    return "SCALP";
-  }
-
-  if (
-    lower.includes("swing") ||
-    lower.includes("trung hạn") ||
-    lower.includes("trung han") ||
-    lower.includes("giữ lệnh") ||
-    lower.includes("giu lenh")
-  ) {
-    return "SWING";
-  }
-
-  const savedMode = replyMode || memory?.preferred_mode;
-  return savedMode === "SCALP" || savedMode === "SWING" ? savedMode : "DEFAULT";
-}
-
-function getModeConfig(mode) {
-  if (mode === "SCALP") {
-    return {
-      mode: "SCALP",
-      intervals: [
-        { interval: "15m", label: "M15" },
-        { interval: "1h", label: "H1" },
-      ],
-      primaryTf: "M15",
-      trendTf: "H1",
-      rule: "SCALP: dùng H1 lấy trend, M15 chọn entry. Mục tiêu và SL dựa trên cấu trúc M15.",
-    };
-  }
-
-  if (mode === "SWING") {
-    return {
-      mode: "SWING",
-      intervals: [
-        { interval: "4h", label: "H4" },
-        { interval: "1d", label: "D1" },
-      ],
-      primaryTf: "H4",
-      trendTf: "D1",
-      rule: "SWING: dùng D1 lấy trend lớn, H4 chọn entry. Mục tiêu và SL dựa trên cấu trúc H4.",
-    };
-  }
-
-  return {
-    mode: "DEFAULT",
-    intervals: [
-      { interval: "1h", label: "H1" },
-      { interval: "4h", label: "H4" },
-      { interval: "1d", label: "D1" },
-    ],
-    primaryTf: "H1",
-    trendTf: "H4",
-    rule: "DEFAULT: dùng H4 xác định xu hướng, H1 chọn entry và D1 làm bối cảnh.",
-  };
 }
 
 // ================= ADMIN =================
@@ -1072,7 +1003,9 @@ async function answerUserMessage(ctx, text) {
   const repliedTurn = replyId == null ? null : messages.find(
     (m) => m?.role === "bot" && m.message_id === replyId
   );
-  const words = marketWords(text);
+  const requestWords = marketWords(text);
+  const requestedMode = explicitTradeMode(requestWords);
+  const words = requestWords.filter((word) => !isTradeModifier(word));
   const symbols = needsContractList(words) ? await getCachedBingXSymbols() : [];
   const market = resolveMarket(text, words, symbols);
   const replyOptions = { reply_to_message_id: messageId };
@@ -1088,14 +1021,14 @@ async function answerUserMessage(ctx, text) {
     ? activeTurn.symbol
     : memory?.last_symbol;
   const symbol = market.symbols[0] || repliedTurn?.symbol || (continuesTopic ? previousSymbol : null);
-  if (!symbol && market.hasIntent) {
+  if (!symbol && (market.hasIntent || requestedMode)) {
     return ctx.reply("Anh/chị gửi giúp em mã cần xem, ví dụ BTCUSDT hoặc ETHUSDT.", replyOptions);
   }
   if (!symbol && !AI_CHAT_ENABLED) return;
 
   await ctx.sendChatAction("typing");
   const history = historyInput(messages, repliedTurn);
-  const mode = symbol ? detectTradeMode(text, memory, repliedTurn?.mode) : null;
+  const mode = symbol ? detectTradeMode(requestedMode, memory?.preferred_mode, repliedTurn?.mode) : null;
   const answer = symbol
     ? await askChatGPT(text, symbol, mode, memory, history)
     : await askChatOnly(text, memory, history);
